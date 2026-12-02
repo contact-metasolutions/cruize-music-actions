@@ -1,0 +1,181 @@
+# .github/workflows/transcode.yml
+#
+# Produces the streaming renditions for uploaded songs, in the background, so a
+# creator never waits on encoding. Runs scripts/transcode-existing-songs.js —
+# the SAME script used to migrate the back catalogue, so there is exactly one
+# transcoding code path and one set of quality rules.
+#
+# THREE WAYS IN, deliberately overlapping:
+#
+#   1. repository_dispatch (type "transcode")
+#      Fired by /api/storage/transcode the instant a song is created. This is
+#      the fast path — renditions usually land within a couple of minutes.
+#
+#   2. schedule (hourly)
+#      The safety net. Any song still flagged `transcodePending` gets picked up
+#      here, so nothing is lost if the dispatch failed, the token expired, the
+#      creator closed the tab mid-request, or GitHub was briefly down. This is
+#      what makes the whole thing durable rather than best-effort.
+#
+#   3. workflow_dispatch
+#      Manual, from the Actions tab. `all` mode ignores the pending flag and
+#      sweeps the entire catalogue — that's the back-catalogue migration.
+#
+# WHY THIS IS SAFE TO RUN REPEATEDLY
+#   The script is idempotent: a song that already has renditions is skipped
+#   unless --redo is passed, and it never modifies `audioURL`. A song is only
+#   ever ADDED to. The worst case for a duplicate run is wasted CI minutes.
+#
+# MINUTES
+#   ffmpeg is preinstalled on ubuntu-latest, so there's no setup cost. Encoding
+#   is roughly 15-30s per song plus download/upload, so a 25-song batch is a few
+#   minutes. Free tier is 2,000 min/month on private repos, unlimited on public.
+#   The hourly sweep exits in seconds when there's nothing pending.
+#
+# REPO SECRETS REQUIRED (Settings → Secrets and variables → Actions):
+#   FIREBASE_PROJECT_ID, FIREBASE_CLIENT_EMAIL, FIREBASE_PRIVATE_KEY
+#   R2_1_ACCOUNT_ID, R2_1_ACCESS_KEY_ID, R2_1_SECRET_ACCESS_KEY,
+#   R2_1_BUCKET, R2_1_PUBLIC_BASE_URL
+#   R2_2_* (same five)  ← optional, only for spillover
+
+# ----------------------------------------------------------------------------
+# PUBLIC REPOSITORY. Everything a run prints is readable by anyone, and so is
+# this file. So: PUBLIC_LOGS=1 makes the scripts print counts, short id tags and
+# error types instead of ids, titles and error text, and each job's output goes
+# through code/scripts/public-logs.js, which removes URLs, emails and long
+# id-like tokens from whatever else gets printed. Secret values are masked by
+# GitHub. Do not add steps that print env, payloads or files, and do not upload
+# artifacts (public repos' artifacts are downloadable by any signed-in user).
+# The job's logic lives in the private repo, checked out into ./code.
+# ----------------------------------------------------------------------------
+
+name: transcode
+
+on:
+  repository_dispatch:
+    types: [transcode]
+  schedule:
+    # Hourly. Cheap when idle: with nothing pending the job finishes in seconds.
+    - cron: '17 * * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'pending = only flagged songs · all = whole catalogue · hls = package older songs for HLS'
+        type: choice
+        options: [pending, all, hls]
+        default: pending
+      limit:
+        description: 'Max songs this run'
+        default: '25'
+
+# One transcode job at a time. Two concurrent runs would both download the same
+# pending songs and race on the same Firestore documents — wasted minutes, and
+# duplicate rendition objects orphaned in the bucket.
+concurrency:
+  group: transcode
+  cancel-in-progress: false
+
+env:
+  PUBLIC_LOGS: '1'
+  LOG_FILTER: ${{ github.workspace }}/code/scripts/public-logs.js
+
+permissions:
+  contents: read
+
+jobs:
+  transcode:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+
+    steps:
+      # The code lives in the PRIVATE repo; this public repo holds only the
+      # workflows. CODE_REPO and CODE_READ_TOKEN are secrets, so the private
+      # repo's name stays out of this file and GitHub masks it in the logs.
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.CODE_REPO }}
+          token: ${{ secrets.CODE_READ_TOKEN }}
+          path: code
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: code/package-lock.json
+
+      # INSTALL ffmpeg — do not rely on the runner image having it.
+      #
+      # This used to say "ffmpeg ships with ubuntu-latest, assert it rather than
+      # assume it". Both halves turned out to be wrong. ubuntu-latest moved to
+      # 24.04, whose image no longer includes ffmpeg — and the assertion was
+      # `ffmpeg -version | head -1`, which cannot fail: a pipeline reports the
+      # exit status of its LAST command, and `head` succeeds happily on the
+      # empty output of a command that does not exist. GitHub runs steps with
+      # `bash -e` but not `-o pipefail`, so the job sailed past a missing binary
+      # and only fell over inside the script.
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+
+      # No pipes. This step must be able to fail.
+      - name: Verify ffmpeg
+        run: |
+          set -euo pipefail
+          ffmpeg -version
+          ffprobe -version
+
+      # The script only needs firebase-admin and the S3 client. `npm ci` pulls
+      # the whole dev toolchain (Next, Sentry, vitest) for no benefit here.
+      - name: Install script dependencies
+        working-directory: code
+        run: npm install --no-save firebase-admin @aws-sdk/client-s3
+
+      - name: Transcode
+        working-directory: code
+        env:
+          FIREBASE_PROJECT_ID:      ${{ secrets.FIREBASE_PROJECT_ID }}
+          FIREBASE_CLIENT_EMAIL:    ${{ secrets.FIREBASE_CLIENT_EMAIL }}
+          FIREBASE_PRIVATE_KEY:     ${{ secrets.FIREBASE_PRIVATE_KEY }}
+          R2_1_ACCOUNT_ID:          ${{ secrets.R2_1_ACCOUNT_ID }}
+          R2_1_ACCESS_KEY_ID:       ${{ secrets.R2_1_ACCESS_KEY_ID }}
+          R2_1_SECRET_ACCESS_KEY:   ${{ secrets.R2_1_SECRET_ACCESS_KEY }}
+          R2_1_BUCKET:              ${{ secrets.R2_1_BUCKET }}
+          R2_1_PUBLIC_BASE_URL:     ${{ secrets.R2_1_PUBLIC_BASE_URL }}
+          R2_2_ACCOUNT_ID:          ${{ secrets.R2_2_ACCOUNT_ID }}
+          R2_2_ACCESS_KEY_ID:       ${{ secrets.R2_2_ACCESS_KEY_ID }}
+          R2_2_SECRET_ACCESS_KEY:   ${{ secrets.R2_2_SECRET_ACCESS_KEY }}
+          R2_2_BUCKET:              ${{ secrets.R2_2_BUCKET }}
+          R2_2_PUBLIC_BASE_URL:     ${{ secrets.R2_2_PUBLIC_BASE_URL }}
+          # The catalogue mirror. Without these the transcode still runs, but the
+          # edge lookup never learns the song was transcoded, and the first play
+          # of every song pays the ~2.9s Node fallback. Same secrets drift.yml
+          # already uses.
+          SUPABASE_CATALOGUE_URL:              ${{ secrets.SUPABASE_CATALOGUE_URL }}
+          SUPABASE_CATALOGUE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_CATALOGUE_SERVICE_ROLE_KEY }}
+        run: |
+          set -o pipefail
+          # A manual "all" run sweeps everything; every other trigger — including
+          # the single-song dispatch — restricts itself to flagged songs. The
+          # dispatch payload names a song, but running the pending set is
+          # strictly better: it costs the same startup and also clears anything
+          # an earlier run missed.
+          MODE="${{ github.event.inputs.mode || 'pending' }}"
+          LIMIT="${{ github.event.inputs.limit || '25' }}"
+
+          ARGS="--apply --limit $LIMIT"
+          if [ "$MODE" = "hls" ]; then
+            # Songs transcoded before HLS existed: package their copies (no
+            # re-encoding). New uploads get HLS in the normal run.
+            ARGS="$ARGS --hls"
+          elif [ "$MODE" != "all" ]; then
+            ARGS="$ARGS --pending-only"
+          fi
+
+          echo "Running: node scripts/transcode-existing-songs.js $ARGS"
+          node scripts/transcode-existing-songs.js $ARGS 2>&1 | node "$LOG_FILTER"
+
+      # The private repo uploads the script's audit CSV (every song id, title and
+      # error) as an artifact. Not here: artifacts of a public repo can be
+      # downloaded by anyone signed in to GitHub.

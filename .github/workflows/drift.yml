@@ -1,0 +1,89 @@
+# ============================================================================
+# DRIFT CHECK — does Supabase still agree with Firestore?
+# ----------------------------------------------------------------------------
+# The mirror is best-effort by design: it never throws, and nothing awaits a
+# result that matters, because a creator losing an upload is worse than the
+# catalogue being briefly stale. The price of that choice is that a mirror which
+# has silently stopped working looks exactly like one that is working.
+#
+# Running the check by hand only catches drift on the days someone remembers.
+# This runs it every morning and fails loudly, which is the whole point: the
+# Firestore read fallbacks cannot be removed on a hunch, and this is the
+# evidence that decides when they can be.
+#
+# READ-ONLY. It opens both databases and compares. It writes to neither.
+# ============================================================================
+
+# ----------------------------------------------------------------------------
+# PUBLIC REPOSITORY. Everything a run prints is readable by anyone, and so is
+# this file. So: PUBLIC_LOGS=1 makes the scripts print counts, short id tags and
+# error types instead of ids, titles and error text, and each job's output goes
+# through code/scripts/public-logs.js, which removes URLs, emails and long
+# id-like tokens from whatever else gets printed. Secret values are masked by
+# GitHub. Do not add steps that print env, payloads or files, and do not upload
+# artifacts (public repos' artifacts are downloadable by any signed-in user).
+# The job's logic lives in the private repo, checked out into ./code.
+# ----------------------------------------------------------------------------
+
+name: drift
+
+on:
+  schedule:
+    # 03:00 UTC — 08:30 IST, after the overnight lull and before the day's
+    # traffic, so a failure is waiting when someone starts work.
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+# Never let two runs overlap; a slow one should be superseded, not doubled.
+concurrency:
+  group: drift
+  cancel-in-progress: false
+
+env:
+  PUBLIC_LOGS: '1'
+  LOG_FILTER: ${{ github.workspace }}/code/scripts/public-logs.js
+
+permissions:
+  contents: read
+
+jobs:
+  drift:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      # The code lives in the PRIVATE repo; this public repo holds only the
+      # workflows. CODE_REPO and CODE_READ_TOKEN are secrets, so the private
+      # repo's name stays out of this file and GitHub masks it in the logs.
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.CODE_REPO }}
+          token: ${{ secrets.CODE_READ_TOKEN }}
+          path: code
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: code/package-lock.json
+
+      # The script needs firebase-admin and nothing else. `npm ci` would pull
+      # the whole app toolchain — Next, Sentry, vitest — for no benefit here.
+      - name: Install script dependencies
+        working-directory: code
+        run: npm install --no-save firebase-admin dotenv
+
+      - name: Check drift
+        env:
+          FIREBASE_PROJECT_ID:                 ${{ secrets.FIREBASE_PROJECT_ID }}
+          FIREBASE_CLIENT_EMAIL:               ${{ secrets.FIREBASE_CLIENT_EMAIL }}
+          FIREBASE_PRIVATE_KEY:                ${{ secrets.FIREBASE_PRIVATE_KEY }}
+          SUPABASE_CATALOGUE_URL:              ${{ secrets.SUPABASE_CATALOGUE_URL }}
+          SUPABASE_CATALOGUE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_CATALOGUE_SERVICE_ROLE_KEY }}
+        # --verbose so a failure names every differing row in the log. Chasing
+        # drift with only a count is guesswork.
+        working-directory: code
+        run: |
+          set -o pipefail
+          node scripts/check-drift.js 2>&1 | node "$LOG_FILTER"
